@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# lockvm — default-deny VMs on QEMU/KVM. Nothing in, nothing out, until you allow it.
+# Deps are installed automatically on apt (Debian/Ubuntu), dnf (Fedora/RHEL/Rocky/Alma) and pacman (Arch) hosts.
+#
+#   lockvm new NAME [debian|rocky|alma|ubuntu|IMAGE_URL]
+#   lockvm allow NAME out tcp/443 example.com      # HTTPS to a hostname (+subdomains): enforced by TLS SNI, not by IP
+#   lockvm allow NAME out tcp/22,8080 example.com  # other ports to a domain: DNS-learned IPs (443 in the list still uses SNI)
+#   lockvm allow NAME out udp/123 any              # any destination
+#   lockvm allow NAME out icmp any                 # ping out (also: icmp example.com / in icmp)
+#   lockvm allow NAME out tcp/22  203.0.113.0/24   # IP / CIDR
+#   lockvm allow NAME in  tcp/22                   # host -> guest (guest is 10.77.N.2)
+#   lockvm allow NAME in  tcp/80 8080              # publish: host:8080 -> guest:80 (external too)
+#   lockvm deny  NAME <same args>                  # remove a rule
+#   lockvm ls | console NAME | log NAME | up|down|rm NAME
+set -euo pipefail
+[[ $EUID = 0 ]] || exec sudo -E "$0" "$@"
+
+D=${LOCKVM_DIR:-/var/lib/lockvm}   # state
+DNS=${LOCKVM_DNS:-1.1.1.2}         # upstream (Cloudflare malware-blocking), only ever asked about allowed domains
+SNIP=${LOCKVM_SNI_PORT:-28443}     # local port of the SNI gate
+mkdir -p "$D/img" "$D/vm"; touch "$D/sni.log"
+
+declare -A IMG=(
+  [debian]=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+  [rocky]=https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+  [alma]=https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2
+  [ubuntu]=https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+)
+
+have() { local c; for c; do command -v "$c" &>/dev/null && return 0; done; return 1; }
+find_qemu() { command -v qemu-system-x86_64 || command -v qemu-kvm || ls /usr/libexec/qemu-kvm 2>/dev/null; }
+
+deps() {
+  local c pk ins miss=""
+  for c in nft dnsmasq socat curl openssl python3 setpriv qemu-img; do have "$c" || miss=1; done
+  [[ -n $(find_qemu) ]] || miss=1
+  have xorriso genisoimage mkisofs || miss=1
+  if [[ -n $miss ]]; then
+    if   have apt-get; then ins="apt-get install -y"
+         pk="qemu-system-x86 qemu-utils nftables dnsmasq-base socat curl openssl python3 xorriso util-linux"
+    elif have dnf;     then ins="dnf install -y"
+         pk="qemu-kvm qemu-img nftables dnsmasq socat curl openssl python3 xorriso util-linux"
+    elif have pacman;  then ins="pacman -S --needed --noconfirm"
+         pk="qemu-system-x86 qemu-img nftables dnsmasq socat curl openssl python libisoburn util-linux"
+    else die "unsupported package manager; install: qemu(kvm), nftables, dnsmasq, socat, curl, openssl, python3, xorriso"; fi
+    echo "lockvm: installing dependencies ($ins)" >&2
+    if have apt-get; then apt-get update -qq; export DEBIAN_FRONTEND=noninteractive; fi
+    $ins $pk
+  fi
+  dnsmasq --version | awk 'NR==1{split($3,v,"."); exit !(v[1]>2||(v[1]==2&&v[2]>=87))}' \
+    || echo "lockvm: dnsmasq < 2.87 has no nftset; domain rules on non-443 ports won't work" >&2
+}
+
+mkiso() {  # mkiso OUT FILES... (cloud-init seed, volume label cidata)
+  local out=$1; shift
+  if have xorriso; then xorriso -as mkisofs -quiet -o "$out" -V cidata -J -r "$@"
+  else "$(command -v genisoimage || command -v mkisofs)" -quiet -o "$out" -V cidata -J -r "$@"; fi
+}
+
+die() { echo "lockvm: $*" >&2; exit 1; }
+vm()  { [[ -d $D/vm/${1:-}  ]] || die "no such vm: ${1:-}"; }
+alive() { [[ -s $1/$2.pid ]] && kill -0 "$(<"$1/$2.pid")" 2>/dev/null; }
+stop()  { alive "$1" "$2" || return 0; local p; p=$(<"$1/$2.pid"); kill "$p"; while [[ -e /proc/$p ]]; do sleep .05; done; }
+
+# SNI gate: one tiny unprivileged process for all VMs. Reads the TLS ClientHello, checks the
+# server name against that VM's allowlist, then connects to the *name* (resolved on the host,
+# public addresses only) — never to the IP the guest picked. This is what makes shared CDN
+# IPs (Cloudflare etc.) safe: allowing example.com no longer allows everything else on its IPs.
+sni_py() { cat <<'PY'
+import asyncio, ipaddress, signal, socket, sys, time
+ALLOW_FILE, PORT = sys.argv[1], int(sys.argv[2])
+ALLOW = {}
+
+def load(*_):
+    t = {}
+    for l in open(ALLOW_FILE):
+        ip, vm, dom = l.split()
+        t.setdefault(ip, (vm, set()))[1].add(dom.lower())
+    ALLOW.clear(); ALLOW.update(t)
+
+def sni(b):
+    try:
+        if b[0] != 22 or b[5] != 1: return None
+        p = 43                                   # 5 record hdr + 4 handshake hdr + 2 version + 32 random
+        p += 1 + b[p]                            # session id
+        p += 2 + int.from_bytes(b[p:p+2], 'big') # cipher suites
+        p += 1 + b[p]                            # compression
+        end = p + 2 + int.from_bytes(b[p:p+2], 'big'); p += 2
+        while p + 4 <= end:
+            t, n = int.from_bytes(b[p:p+2], 'big'), int.from_bytes(b[p+2:p+4], 'big'); p += 4
+            if t == 0:
+                l = int.from_bytes(b[p+3:p+5], 'big')
+                return b[p+5:p+5+l].decode('ascii').lower().rstrip('.')
+            p += n
+    except Exception:
+        pass
+
+def log(vm, verdict, name): print(time.strftime('%F %T'), vm, verdict, repr(name), flush=True)
+
+async def pipe(r, w):
+    try:
+        while d := await r.read(65536):
+            w.write(d); await w.drain()
+    except Exception:
+        pass
+    finally:
+        w.close()
+
+async def handle(r, w):
+    vm, doms = ALLOW.get(w.get_extra_info('peername')[0], (None, ()))
+    try:
+        if vm is None: return                    # not a lockvm guest: no open proxy for anyone else
+        h = await asyncio.wait_for(r.readexactly(5), 5)
+        b = h + await asyncio.wait_for(r.readexactly(int.from_bytes(h[3:5], 'big')), 5)
+        name = sni(b)
+        if not name or not any(name == d or name.endswith('.' + d) for d in doms):
+            return log(vm, 'deny', name)
+        try: infos = await asyncio.get_running_loop().getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+        except OSError: return log(vm, 'unresolved', name)
+        ur = None
+        for a in {i[4][0] for i in infos if ipaddress.ip_address(i[4][0]).is_global}:
+            try: ur, uw = await asyncio.wait_for(asyncio.open_connection(a, 443), 10); break
+            except Exception: pass
+        if ur is None: return log(vm, 'unreachable', name)
+        uw.write(b)
+        await asyncio.gather(pipe(r, uw), pipe(ur, w))
+    except Exception:
+        pass
+    finally:
+        w.close()
+
+async def main():
+    load()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, load)
+    async with await asyncio.start_server(handle, '0.0.0.0', PORT) as s:
+        await s.serve_forever()
+
+asyncio.run(main())
+PY
+}
+
+addrules() { sed -e '/^[[:space:]]*$/d' -e "s/^[[:space:]]*/add rule ip lockvm $1 /"; }
+
+# Regenerate firewall, per-VM DNS allowlists and the SNI allowlist from the rule files.
+fw() {
+  local sets="" fwd="" inp="" out="" pre="" sni="" dns v n i g k dir spec arg x proto port frag m s rest vsni vpre
+  for v in "$D"/vm/*/; do
+    [[ -f $v/idx ]] || continue
+ip link show "lv$(<"$v/idx")" &>/dev/null && {
+  coexist "$(<"$v/idx")" ||
+    echo "lockvm: WARNING: firewall coexistence failed for $(basename "$v")" >&2
+}
+  done
+  for v in "$D"/vm/*/; do
+    [[ -f $v/idx ]] || continue
+    n=$(basename "$v"); i=$(<"$v/idx"); g=10.77.$i.2; k=0; vsni=0; vpre=""
+    # guest -> host: only DNS (+ the SNI gate if used). host -> guest: only replies + explicit "in" rules.
+    inp+="iifname lv$i ct state established,related accept
+iifname lv$i udp dport 53 accept
+iifname lv$i tcp dport 53 accept
+"
+    out+="oifname lv$i ct state established,related accept
+"
+    dns="interface=lv$i
+listen-address=10.77.$i.1
+bind-interfaces
+no-resolv
+no-hosts
+log-queries
+log-facility=$v/dns.log
+pid-file=$v/dnsmasq.pid
+"
+    while read -r dir spec arg x; do
+      [[ -n $dir ]] || continue
+      proto=${spec%%/*}; port=""; [[ $spec == */* ]] && port=${spec#*/}
+      if   [[ $proto == icmp ]]; then frag="icmp type echo-request"   # ping (replies pass via conntrack)
+      elif [[ -n $port ]];       then frag="$proto dport { $port }"
+      else                            frag="meta l4proto $proto"; fi
+      k=$((k+1))
+      if [[ $dir == out ]]; then
+        if [[ -z $arg || $arg == any || $arg =~ ^[0-9./]+$ ]]; then   # any / IP / CIDR: plain firewall rule
+          m=""; [[ -n $arg && $arg != any ]] && m="ip daddr $arg "
+          fwd+="iifname lv$i $m$frag accept"$'\n'
+          # direct 443 rules must skip the SNI redirect
+          if [[ $proto == tcp && ( -z $port || ",$port," == *,443,* ) ]]; then
+            vpre+="iifname lv$i ${m}tcp dport 443 accept"$'\n'
+          fi
+        else                                                          # domain
+          dns+="server=/$arg/$DNS"$'\n'
+          rest=",$port,"
+          if [[ $proto == tcp && ( -z $port || $rest == *,443,* ) ]]; then
+            sni+="$g $n $arg"$'\n'; vsni=1; rest=${rest//,443,/,}      # 443 -> SNI gate
+          fi
+          rest=${rest#,}; rest=${rest%,}
+          if [[ -z $port || -n $rest ]]; then                          # remaining ports -> DNS-learned IP set
+            [[ -n $rest ]] && frag="$proto dport { $rest }"
+            s=${n//[^a-zA-Z0-9]/_}_$k
+            sets+="add set ip lockvm $s { type ipv4_addr; flags timeout; }"$'\n'
+            dns+="nftset=/$arg/4#ip#lockvm#$s"$'\n'
+            fwd+="iifname lv$i ip daddr @$s $frag accept"$'\n'
+          fi
+        fi
+      else
+        out+="oifname lv$i ip daddr $g $frag accept"$'\n'
+        if [[ -n $arg ]]; then                  # publish host:arg -> guest:port
+          pre+="iifname != \"lv*\" $proto dport $arg dnat to $g:$port"$'\n'
+          fwd+="oifname lv$i ip daddr $g $frag accept"$'\n'
+        fi
+      fi
+    done < "$v/rules"
+    if ((vsni)); then
+      pre+="$vpre""iifname lv$i tcp dport 443 redirect to :$SNIP"$'\n'
+      inp+="iifname lv$i tcp dport $SNIP accept"$'\n'
+    fi
+    inp+="iifname lv$i drop"$'\n'
+    out+="oifname lv$i drop"$'\n'
+    printf '%s\n' "$dns" > "$v/dnsmasq.conf"
+  done
+
+  # Atomic in-place update: rules are replaced, but the DNS-learned IP sets survive
+  # (guests cache DNS answers; wiping the sets would break them until the cache expires).
+  fwd=$'ct state established,related accept\niifname "lv*" oifname "lv*" drop\n'"$fwd"$'iifname "lv*" limit rate 5/second log prefix "lockvm-deny "\n'
+  inp="iifname != \"lv*\" tcp dport $SNIP drop"$'\n'"$inp"
+  nft -f - <<EOF
+add table ip lockvm
+$sets
+add chain ip lockvm lv_fwd { type filter hook forward priority 0; policy drop; }
+add chain ip lockvm lv_in { type filter hook input priority 0; }
+add chain ip lockvm lv_out { type filter hook output priority 0; }
+add chain ip lockvm lv_pre { type nat hook prerouting priority -100; }
+add chain ip lockvm lv_post { type nat hook postrouting priority 100; }
+flush chain ip lockvm lv_fwd
+flush chain ip lockvm lv_in
+flush chain ip lockvm lv_out
+flush chain ip lockvm lv_pre
+flush chain ip lockvm lv_post
+$(addrules lv_fwd <<<"$fwd")
+$(addrules lv_in <<<"$inp")
+$(addrules lv_out <<<"$out")
+$(addrules lv_pre <<<"$pre")
+add rule ip lockvm lv_post ip saddr 10.77.0.0/16 oifname != "lv*" masquerade
+EOF
+
+  # SNI gate: (re)start if its code changed, otherwise just reload the allowlist
+  sni_py > "$D/sni.py.new"
+  if cmp -s "$D/sni.py.new" "$D/sni.py" 2>/dev/null; then rm -f "$D/sni.py.new"
+  else mv "$D/sni.py.new" "$D/sni.py"; stop "$D" sni; fi
+  printf '%s' "$sni" > "$D/sni.allow.new"; mv "$D/sni.allow.new" "$D/sni.allow"
+  if alive "$D" sni; then kill -HUP "$(<"$D/sni.pid")"
+  elif [[ -n $sni ]]; then
+    nohup setpriv --reuid=65534 --regid=65534 --clear-groups \
+      python3 "$D/sni.py" "$D/sni.allow" "$SNIP" >> "$D/sni.log" 2>&1 &
+    echo $! > "$D/sni.pid"
+  fi
+
+  for v in "$D"/vm/*/; do
+    [[ -f $v/idx ]] || continue
+    ip link show "lv$(<"$v/idx")" &>/dev/null || continue
+    stop "$v" dnsmasq; dnsmasq -C "$v/dnsmasq.conf"
+  done
+}
+
+# Other host firewalls drop what they don't know (firewalld: input + forward, ufw/Docker: forward).
+# Let our lv* interfaces through them; lockvm's own table is the real policy.
+coexist() {
+  local i=$1 f
+  if have firewall-cmd && firewall-cmd --state &>/dev/null; then
+    firewall-cmd --permanent --get-policies | grep -qw lockvm || {
+      firewall-cmd --permanent --new-policy lockvm
+      firewall-cmd --permanent --policy lockvm --add-ingress-zone trusted
+      firewall-cmd --permanent --policy lockvm --add-egress-zone ANY
+      firewall-cmd --permanent --policy lockvm --set-target ACCEPT
+      firewall-cmd --reload
+    }
+    firewall-cmd --zone=trusted --change-interface="lv$i"
+  fi
+  if have ufw && ufw status | grep -q '^Status: active'; then
+    for f in "allow in" "route allow in" "route allow out"; do ufw $f on "lv$i" >/dev/null; done
+  fi
+  if have iptables && iptables -n -L DOCKER-USER &>/dev/null; then
+    for f in -i -o; do
+      if ! iptables -C DOCKER-USER "$f" "lv$i" -j ACCEPT 2>/dev/null; then
+        iptables -I DOCKER-USER "$f" "lv$i" -j ACCEPT ||
+          echo "lockvm: WARNING: failed to add Docker rule ($f lv$i)" >&2
+      fi
+    done
+  fi
+if [[ -x $D/coexist.sh ]]; then
+  "$D/coexist.sh" "lv$i"
+fi
+return 0
+}
+
+up() {
+  vm "$1"; local v=$D/vm/$1 i; i=$(<"$v/idx"); deps
+  ip link show "lv$i" &>/dev/null || {
+    ip tuntap add dev "lv$i" mode tap
+    ip addr add "10.77.$i.1/30" dev "lv$i"
+    ip link set "lv$i" up
+  }
+  sysctl -qw net.ipv4.ip_forward=1
+  fw
+  alive "$v" qemu && return 0
+  "$(find_qemu)" -name "$1" -machine q35,accel=kvm:tcg -cpu max \
+    -smp "${CPUS:-2}" -m "${MEM:-1024}" -display none -monitor none \
+    -daemonize -pidfile "$v/qemu.pid" \
+    -drive "file=$v/disk.qcow2,if=virtio" \
+    -drive "file=$v/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev "tap,id=n,ifname=lv$i,script=no,downscript=no" -device virtio-net-pci,netdev=n \
+    -serial "unix:$v/console,server,nowait"
+}
+
+down() {
+  vm "$1"; local v=$D/vm/$1
+  stop "$v" qemu; stop "$v" dnsmasq
+  ip link del "lv$(<"$v/idx")" 2>/dev/null || true
+}
+
+new() {
+  local n=${1:?name} u=${2:-debian} v=$D/vm/$1 i=1 f pw key h taken
+  u=${IMG[$u]:-$u}; deps
+  [[ ! -e $v ]] || die "$n exists"
+  f=$D/img/${u##*/}; [[ -f $f ]] || curl -fL# -o "$f" "$u"
+  taken=$(find "$D/vm" -name idx -exec cat {} + 2>/dev/null || true)
+  while grep -qx "$i" <<<"$taken"; do i=$((i+1)); done
+  mkdir "$v"; echo "$i" > "$v/idx"; : > "$v/rules"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$f" "$v/disk.qcow2" "${DISK:-10G}"
+
+  pw=$(openssl rand -base64 9); echo "$pw" > "$v/password"; chmod 600 "$v/password"
+  h=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+  key=$(cat "$h"/.ssh/*.pub 2>/dev/null | head -1 || true)
+
+  cat > "$v/user-data" <<EOF
+#cloud-config
+hostname: $n
+ssh_pwauth: false
+users:
+- {name: admin, sudo: "ALL=(ALL) NOPASSWD:ALL", shell: /bin/bash, lock_passwd: false, plain_text_passwd: "$pw"${key:+, ssh_authorized_keys: ["$key"]}}
+EOF
+  printf 'instance-id: %s\nlocal-hostname: %s\n' "$n" "$n" > "$v/meta-data"
+  cat > "$v/network-config" <<EOF
+version: 2
+ethernets:
+  nic:
+    match: {name: "e*"}
+    addresses: [10.77.$i.2/30]
+    routes: [{to: default, via: 10.77.$i.1}]
+    nameservers: {addresses: [10.77.$i.1]}
+EOF
+  mkiso "$v/seed.iso" "$v/user-data" "$v/meta-data" "$v/network-config"
+  up "$n"
+  echo "$n up, fully locked. Console: lockvm console $n   login: admin / $pw"
+}
+
+rule() {  # rule add|del NAME out|in PROTO[/PORT] [DEST|HOSTPORT]
+  local op=$1 n=$2; shift 2; vm "$n"
+  local d=${1:-} spec=${2:-} arg=${3:-} r=$D/vm/$n/rules line="$*"
+  [[ $d == out || $d == in ]] || die "usage: allow|deny NAME out|in tcp/443|udp/53|icmp [DEST|HOSTPORT]"
+  if [[ $op == add ]]; then
+    [[ $spec =~ ^((tcp|udp)(/[0-9,-]+)?|icmp)$ ]] || die "bad protocol '$spec' (use tcp/443, udp/53, tcp/8000-8100, icmp)"
+    [[ $arg =~ ^[A-Za-z0-9./*-]*$ && $# -le 3 ]] || die "bad destination '$arg'"
+    [[ $d == out || -z $arg || ( $spec =~ ^(tcp|udp)/[0-9]+$ && $arg =~ ^[0-9]+$ ) ]] ||
+      die "'in ... $arg' publishes a host port: allow NAME in tcp/80 8080  (for ping from the host: allow NAME in icmp)"
+    grep -qxF "$line" "$r" || echo "$line" >> "$r"
+    fw || { grep -vxF "$line" "$r" > "$r.new" || true; mv "$r.new" "$r"; fw; die "rule rejected: $line"; }
+  else
+    grep -vxF "$line" "$r" > "$r.new" || true; mv "$r.new" "$r"; fw
+  fi
+}
+
+lsvm() {
+  local v i s
+  for v in "$D"/vm/*/; do
+    [[ -f $v/idx ]] || continue; i=$(<"$v/idx"); s=down; alive "$v" qemu && s=up
+    printf '%-14s %-5s 10.77.%s.2\n' "$(basename "$v")" "$s" "$i"; sed 's/^/    /' "$v/rules"
+  done
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  new)     new "$@" ;;
+  allow)   rule add "$@" ;;
+  deny)    rule del "$@" ;;
+  ls)      lsvm ;;
+  up)      up "$1" ;;
+  down)    down "$1" ;;
+  rm)      down "$1"; rm -rf "${D:?}/vm/$1"; fw ;;
+  console) vm "$1"; exec socat -,raw,echo=0,escape=0x1d "unix-connect:$D/vm/$1/console" ;;  # Ctrl-] exits
+  log)     vm "$1"   # DNS queries + SNI denies for this VM. IP-level drops: journalctl -kf | grep lockvm-deny
+           { tail -n 20 -f "$D/vm/$1/dns.log" & tail -n 20 -f "$D/sni.log" | grep --line-buffered " $1 "; } ;;
+  *)       sed -n '2,17p' "$0" ;;
+esac
