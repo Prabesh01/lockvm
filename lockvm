@@ -331,13 +331,33 @@ new() {
   h=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
   key=$(cat "$h"/.ssh/*.pub 2>/dev/null | head -1 || true)
 
-  cat > "$v/user-data" <<EOF
+
+cat > "$v/user-data" <<EOF
 #cloud-config
 hostname: $n
 ssh_pwauth: false
 users:
 - {name: admin, sudo: "ALL=(ALL) NOPASSWD:ALL", shell: /bin/bash, lock_passwd: false, plain_text_passwd: "$pw"${key:+, ssh_authorized_keys: ["$key"]}}
+
+runcmd:
+  - |
+    if command -v nmcli >/dev/null 2>&1; then
+      if ! nmcli -t -f NAME connection show | grep -Fxq lockvm; then
+        nmcli connection add type ethernet ifname eth0 con-name lockvm
+      fi
+
+      nmcli connection modify lockvm \\
+        connection.autoconnect yes \\
+        ipv4.method manual \\
+        ipv4.addresses 10.77.$i.2/30 \\
+        ipv4.gateway 10.77.$i.1 \\
+        ipv4.dns 10.77.$i.1 \\
+        ipv6.method disabled
+
+      nmcli connection up lockvm
+    fi
 EOF
+
   printf 'instance-id: %s\nlocal-hostname: %s\n' "$n" "$n" > "$v/meta-data"
   cat > "$v/network-config" <<EOF
 version: 2
