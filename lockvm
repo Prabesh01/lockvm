@@ -162,6 +162,7 @@ iifname lv$i tcp dport 53 accept
     out+="oifname lv$i ct state established,related accept
 "
     dns="interface=lv$i
+except-interface=lo
 listen-address=10.77.$i.1
 bind-interfaces
 no-resolv
